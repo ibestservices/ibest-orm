@@ -2,7 +2,7 @@
  * 查询构建器
  */
 
-import { Class, ValueType, ValuesBucket, OrderDirection, WhereCondition, ConditionValue, RelationType } from '../types';
+import { Class, ValueType, ValuesBucket, OrderDirection, WhereCondition, RelationType } from '../types';
 import { metadataStorage, EntityMetadata, ColumnMetadata, RelationMetadata } from '../types/metadata';
 import { DatabaseAdapter, ResultSet } from '../adapter/BaseAdapter';
 import { QueryError, ErrorCode, ORMError } from '../error';
@@ -20,6 +20,11 @@ interface ConditionItem {
   value: ValueType | ValueType[];
 }
 
+const conditionOperators = new Map<string, string>([
+  ['eq', '='], ['ne', '!='], ['gt', '>'], ['gte', '>='], ['lt', '<'], ['lte', '<='],
+  ['like', 'LIKE'], ['in', 'IN'], ['notIn', 'NOT IN'], ['between', 'BETWEEN']
+]);
+
 /**
  * 查询构建器
  */
@@ -36,7 +41,8 @@ export class QueryBuilder<T = unknown> {
   private offsetValue?: number;
   private groupByFields: string[] = [];
   private preloadRelations: string[] = [];
-  private includeTrashed: boolean = false;
+  private trashScope: 'active' | 'deleted' | 'all' = 'active';
+  private unsafeWriteFilter = false;
   private enableLazy: boolean = false;
 
   private nextConditionType: 'and' | 'or' = 'and';
@@ -244,21 +250,16 @@ export class QueryBuilder<T = unknown> {
    * 包含已软删除的记录
    */
   withTrashed(): this {
-    this.includeTrashed = true;
+    this.trashScope = 'all';
     return this;
   }
 
-  /**
-   * 只查询已软删除的记录
-   */
+  /** 仅匹配已软删除的记录。 */
   onlyTrashed(): this {
-    this.includeTrashed = true;
-    if (this.metadata) {
-      const softDeleteCol = this.metadata.columns.find(c => c.isSoftDelete);
-      if (softDeleteCol) {
-        this.addCondition(softDeleteCol.propertyKey, 'IS NOT NULL', null);
-      }
+    if (!this.metadata?.columns.some(col => col.isSoftDelete)) {
+      throw new ORMError({ code: ErrorCode.SOFT_DELETE_NOT_CONFIGURED, table: this.tableName });
     }
+    this.trashScope = 'deleted';
     return this;
   }
 
@@ -459,7 +460,7 @@ export class QueryBuilder<T = unknown> {
       }
     }
 
-    const whereClause = this.buildWhereClause();
+    const whereClause = this.buildWhereClause(true);
     return this.adapter.update(this.tableName, values, whereClause.sql.replace(' WHERE ', ''), whereClause.params);
   }
 
@@ -469,7 +470,7 @@ export class QueryBuilder<T = unknown> {
   delete(): number {
     this.ensureTable();
 
-    const whereClause = this.buildWhereClause();
+    const whereClause = this.buildWhereClause(true);
     return this.adapter.delete(this.tableName, whereClause.sql.replace(' WHERE ', ''), whereClause.params);
   }
 
@@ -497,7 +498,7 @@ export class QueryBuilder<T = unknown> {
     }
 
     const values: ValuesBucket = { [softDeleteCol.name]: getLocalTimeString() };
-    const whereClause = this.buildWhereClause();
+    const whereClause = this.buildWhereClause(true);
     return this.adapter.update(this.tableName, values, whereClause.sql.replace(' WHERE ', ''), whereClause.params);
   }
 
@@ -513,7 +514,7 @@ export class QueryBuilder<T = unknown> {
     if (!softDeleteCol) return 0;
 
     const values: ValuesBucket = { [softDeleteCol.name]: null };
-    const whereClause = this.buildWhereClause();
+    const whereClause = this.buildWhereClause(true, 'deleted');
     return this.adapter.update(this.tableName, values, whereClause.sql.replace(' WHERE ', ''), whereClause.params);
   }
 
@@ -523,9 +524,7 @@ export class QueryBuilder<T = unknown> {
   forceDelete(): number {
     this.ensureTable();
 
-    // 临时包含已删除记录，确保能删除软删除的数据
-    this.includeTrashed = true;
-    const whereClause = this.buildWhereClause();
+    const whereClause = this.buildWhereClause(true, this.trashScope === 'deleted' ? 'deleted' : 'all');
     return this.adapter.delete(this.tableName, whereClause.sql.replace(' WHERE ', ''), whereClause.params);
   }
 
@@ -540,7 +539,9 @@ export class QueryBuilder<T = unknown> {
     this.offsetValue = undefined;
     this.groupByFields = [];
     this.preloadRelations = [];
-    this.includeTrashed = false;
+    this.trashScope = 'active';
+    this.unsafeWriteFilter = false;
+    this.enableLazy = false;
     this.nextConditionType = 'and';
     return this;
   }
@@ -557,37 +558,54 @@ export class QueryBuilder<T = unknown> {
   }
 
   private addCondition(field: string, operator: string, value: ValueType | ValueType[]): void {
+    if (typeof field !== 'string' || !field.trim() || value === undefined) {
+      throw new ORMError({ code: ErrorCode.INVALID_QUERY, field, table: this.tableName });
+    }
+    const column = this.toColumnName(field);
+    // WHERE 仅接受字段名，避免将表达式当作删除条件的标识符。
+    if (!/^[a-zA-Z_\u0080-\uffff][\w$\u0080-\uffff]*(\.[a-zA-Z_\u0080-\uffff][\w$\u0080-\uffff]*)*$/.test(column)) {
+      throw new ORMError({ code: ErrorCode.INVALID_QUERY, field, table: this.tableName });
+    }
+    if (Array.isArray(value) && operator === '=') operator = 'IN';
+    const needsArray = operator === 'IN' || operator === 'NOT IN' || operator === 'BETWEEN';
+    if (needsArray !== Array.isArray(value) || (Array.isArray(value) &&
+      (Array.from(value).some(v => v === undefined) || (operator === 'BETWEEN' && value.length !== 2)))) {
+      throw new ORMError({ code: ErrorCode.INVALID_QUERY, field, table: this.tableName });
+    }
+    if (value === null && operator === '=') operator = 'IS NULL';
+    if (value === null && operator === '!=') operator = 'IS NOT NULL';
     this.conditions.push({
       type: this.nextConditionType,
-      field: this.toColumnName(field),
+      field: column,
       operator,
-      value
+      value: Array.isArray(value) ? [...value] : value
     });
     this.nextConditionType = 'and';
   }
 
   private parseObjectConditions(conditions: WhereCondition<T>): void {
-    for (const [field, condition] of Object.entries(conditions)) {
-      if (condition === undefined) continue;
-
-      if (isPlainObject(condition)) {
-        const cond = condition as Record<string, unknown>;
-        if ('eq' in cond) this.addCondition(field, '=', cond['eq'] as ValueType);
-        else if ('ne' in cond) this.addCondition(field, '!=', cond['ne'] as ValueType);
-        else if ('gt' in cond) this.addCondition(field, '>', cond['gt'] as ValueType);
-        else if ('gte' in cond) this.addCondition(field, '>=', cond['gte'] as ValueType);
-        else if ('lt' in cond) this.addCondition(field, '<', cond['lt'] as ValueType);
-        else if ('lte' in cond) this.addCondition(field, '<=', cond['lte'] as ValueType);
-        else if ('like' in cond) this.addCondition(field, 'LIKE', cond['like'] as string);
-        else if ('in' in cond) this.addCondition(field, 'IN', cond['in'] as ValueType[]);
-        else if ('notIn' in cond) this.addCondition(field, 'NOT IN', cond['notIn'] as ValueType[]);
-        else if ('between' in cond) this.addCondition(field, 'BETWEEN', cond['between'] as ValueType[]);
-        else if ('isNull' in cond) {
-          if (cond['isNull']) this.addCondition(field, 'IS NULL', null);
-          else this.addCondition(field, 'IS NOT NULL', null);
-        }
-      } else {
+    const fields = Object.entries(conditions);
+    if (fields.length === 0) this.unsafeWriteFilter = true;
+    for (const [field, condition] of fields) {
+      // 读取时仍允许可选条件，写入时不可静默省略。
+      if (condition === undefined) {
+        this.unsafeWriteFilter = true;
+        continue;
+      }
+      if (!isPlainObject(condition) || condition instanceof Uint8Array) {
         this.addCondition(field, '=', condition as ValueType);
+        continue;
+      }
+      const entries = Object.entries(condition);
+      if (!entries.length) throw new ORMError({ code: ErrorCode.INVALID_QUERY, field });
+      for (const [key, value] of entries) {
+        if (key === 'isNull' && typeof value === 'boolean') {
+          this.addCondition(field, value ? 'IS NULL' : 'IS NOT NULL', null);
+        } else {
+          const operator = conditionOperators.get(key);
+          if (!operator) throw new ORMError({ code: ErrorCode.INVALID_QUERY, field });
+          this.addCondition(field, operator, value as ValueType | ValueType[]);
+        }
       }
     }
   }
@@ -647,22 +665,12 @@ export class QueryBuilder<T = unknown> {
     return { sql, params: whereClause.params };
   }
 
-  private buildWhereClause(): { sql: string; params: ValueType[] } {
+  private buildWhereClause(write = false, scope = this.trashScope): { sql: string; params: ValueType[] } {
+    if (write && this.unsafeWriteFilter) {
+      throw new ORMError({ code: ErrorCode.INVALID_QUERY, table: this.tableName });
+    }
     const parts: string[] = [];
     const params: ValueType[] = [];
-
-    // 自动添加软删除过滤条件
-    if (!this.includeTrashed && this.metadata) {
-      const softDeleteCol = this.metadata.columns.find(c => c.isSoftDelete);
-      if (softDeleteCol) {
-        parts.push(`${softDeleteCol.name} IS NULL`);
-      }
-    }
-
-    if (this.conditions.length === 0 && parts.length === 0) {
-      return { sql: '', params: [] };
-    }
-
     for (let i = 0; i < this.conditions.length; i++) {
       const cond = this.conditions[i];
       let clause = '';
@@ -671,9 +679,16 @@ export class QueryBuilder<T = unknown> {
         clause = `${cond.field} ${cond.operator}`;
       } else if (cond.operator === 'IN' || cond.operator === 'NOT IN') {
         const values = cond.value as ValueType[];
-        const placeholders = values.map(() => '?').join(', ');
-        clause = `${cond.field} ${cond.operator} (${placeholders})`;
-        params.push(...values);
+        if (values.length === 0) {
+          if (write && cond.operator === 'NOT IN') {
+            throw new ORMError({ code: ErrorCode.INVALID_QUERY, field: cond.field });
+          }
+          clause = cond.operator === 'IN' ? '0 = 1' : '1 = 1';
+        } else {
+          const placeholders = values.map(() => '?').join(', ');
+          clause = `${cond.field} ${cond.operator} (${placeholders})`;
+          params.push(...values);
+        }
       } else if (cond.operator === 'BETWEEN') {
         const [min, max] = cond.value as ValueType[];
         clause = `${cond.field} BETWEEN ? AND ?`;
@@ -683,15 +698,16 @@ export class QueryBuilder<T = unknown> {
         params.push(cond.value as ValueType);
       }
 
-      // 如果 parts 已有软删除条件或之前的条件，用 AND 连接
-      if (parts.length === 0) {
-        parts.push(clause);
-      } else {
-        parts.push(`${cond.type.toUpperCase()} ${clause}`);
-      }
+      parts.push(parts.length === 0 ? clause : `${cond.type.toUpperCase()} ${clause}`);
     }
 
-    return { sql: ` WHERE ${parts.join(' ')}`, params };
+    let filter = parts.join(' ');
+    const deleted = this.metadata?.columns.find(c => c.isSoftDelete);
+    if (deleted && scope !== 'all') {
+      const guard = `${deleted.name} IS ${scope === 'deleted' ? 'NOT ' : ''}NULL`;
+      filter = filter ? `${guard} AND (${filter})` : guard;
+    }
+    return { sql: filter ? ' WHERE ' + filter : '', params };
   }
 
   private parseResultSet(resultSet: ResultSet): T[] {

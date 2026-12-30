@@ -52,16 +52,17 @@ OpenHarmony ohpm 环境配置等更多内容，请参考[如何安装 OpenHarmon
 ### 1. 初始化
 
 ```ts
-import { initORM, createRelationalStoreAdapter } from '@ibestservices/ibest-orm';
+import { relationalStore } from '@kit.ArkData';
+import { LogLevel, initORM, createRelationalStoreAdapter } from '@ibestservices/ibest-orm';
 
-onWindowStageCreate(windowStage: window.WindowStage): void {
+async onWindowStageCreate(windowStage: window.WindowStage): Promise<void> {
   // 创建适配器
   const adapter = await createRelationalStoreAdapter(this.context, {
     name: 'app.db',
     securityLevel: relationalStore.SecurityLevel.S1
   });
   // 初始化 ORM
-  initORM({ adapter, logLevel: 'debug' });
+  initORM({ adapter, logLevel: LogLevel.DEBUG });
   windowStage.loadContent('pages/Index');
 }
 ```
@@ -180,7 +181,7 @@ orm.deleteById(User, [1, 2, 3]);  // 批量删除
 
 ```ts
 // 回调式事务（推荐）
-orm.transaction(() => {
+await orm.transaction(async () => {
   orm.insert(user1);
   orm.insert(user2);
   // 自动提交，出错自动回滚
@@ -200,7 +201,7 @@ try {
 ### 🔧 数据库迁移
 
 ```ts
-// 自动迁移（创建表、新增/删除/修改字段）
+// 自动迁移（创建缺失的表和新增字段）
 orm.migrate(User);
 
 // 查看迁移日志
@@ -249,8 +250,8 @@ class Article {
   deletedAt?: string;
 }
 
-// 软删除
-orm.query(Article).where({ id: 1 }).delete();
+// 显式软删除。delete() 是物理删除，无法恢复。
+orm.query(Article).where({ id: 1 }).softDelete();
 
 // 查询包含已删除
 orm.query(Article).withTrashed().find();
@@ -326,6 +327,14 @@ import { setErrorLocale } from '@ibestservices/ibest-orm';
 setErrorLocale('zh');  // 中文错误信息
 setErrorLocale('en');  // 英文错误信息
 ```
+
+## 2.0.5 升级提示
+
+- 写入时请提供有效条件。直接调用无条件的 delete() 仍会物理删除当前范围内的记录。
+- 复合主键在插入、更新、删除时必须提供完整键值。级联写入与 deleteById 不支持复合主键。
+- 手动嵌套事务只要发生一次回滚，最外层提交就会回滚并抛错。同一实例上的回调事务应按顺序等待完成。
+- 修改列类型仅支持简单表。复杂结构请先备份再显式迁移。dropColumn 的第三个参数不再接受 false。
+- 默认不记录绑定参数。如需调试，请在本地调试环境显式调用 getLogger().setLogParameters(true)。
 
 ## 使用注意事项
 

@@ -55,5 +55,6 @@ function autoDetectPrimaryKey(target: Class): void {
     idColumn.isAutoIncrement = true;
     idColumn.type = ColumnType.INTEGER;
     entity.primaryKey = idColumn;
+    entity.primaryKeys.push(idColumn);
   }
 }

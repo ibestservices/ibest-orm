@@ -9,86 +9,90 @@ import { DatabaseAdapter } from '../adapter';
 
 // ========== 实体定义 ==========
 
-@Table()
-class RUser {
-  @PrimaryKey()
-  id?: number;
-  @Column()
-  name!: string;
-  @HasOne(() => RProfile, { foreignKey: 'user_id', cascade: [CascadeType.Create, CascadeType.Update, CascadeType.Delete] })
-  profile?: RProfile;
-  @HasMany(() => ROrder, { foreignKey: 'user_id', cascade: [CascadeType.Create, CascadeType.Update, CascadeType.Delete] })
-  orders?: ROrder[];
-}
+function createModels() {
+  @Table({ name: 'r_user' })
+  class RUser {
+    @PrimaryKey()
+    id?: number;
+    @Column()
+    name!: string;
+    @HasOne(() => RProfile, { foreignKey: 'user_id', cascade: [CascadeType.Create, CascadeType.Update, CascadeType.Delete] })
+    profile?: RProfile;
+    @HasMany(() => ROrder, { foreignKey: 'user_id', cascade: [CascadeType.Create, CascadeType.Update, CascadeType.Delete] })
+    orders?: ROrder[];
+  }
 
-@Table()
-class RProfile {
-  @PrimaryKey()
-  id?: number;
-  @Column({ name: 'user_id', type: ColumnType.INTEGER })
-  userId?: number;
-  @Column()
-  bio?: string;
-  @Column()
-  avatar?: string;
-  @BelongsTo(() => RUser, { foreignKey: 'userId' })
-  user?: RUser;
-}
+  @Table({ name: 'r_profile' })
+  class RProfile {
+    @PrimaryKey()
+    id?: number;
+    @Column({ name: 'user_id', type: ColumnType.INTEGER })
+    userId?: number;
+    @Column()
+    bio?: string;
+    @Column()
+    avatar?: string;
+    @BelongsTo(() => RUser, { foreignKey: 'userId' })
+    user?: RUser;
+  }
 
-@Table()
-class ROrder {
-  @PrimaryKey()
-  id?: number;
-  @Column({ name: 'user_id', type: ColumnType.INTEGER })
-  userId?: number;
-  @Column()
-  productName!: string;
-  @Column({ type: ColumnType.REAL })
-  amount?: number;
-  @BelongsTo(() => RUser, { foreignKey: 'userId' })
-  user?: RUser;
-}
+  @Table({ name: 'r_order' })
+  class ROrder {
+    @PrimaryKey()
+    id?: number;
+    @Column({ name: 'user_id', type: ColumnType.INTEGER })
+    userId?: number;
+    @Column()
+    productName!: string;
+    @Column({ type: ColumnType.REAL })
+    amount?: number;
+    @BelongsTo(() => RUser, { foreignKey: 'userId' })
+    user?: RUser;
+  }
 
-@Table()
-class RArticle {
-  @PrimaryKey()
-  id?: number;
-  @Column()
-  title!: string;
-  @ManyToMany(() => RTag, { through: 'r_article_tag', throughForeignKey: 'article_id', throughOtherKey: 'tag_id', cascade: [CascadeType.Create, CascadeType.Update, CascadeType.Delete] })
-  tags?: RTag[];
-}
+  @Table({ name: 'r_article' })
+  class RArticle {
+    @PrimaryKey()
+    id?: number;
+    @Column()
+    title!: string;
+    @ManyToMany(() => RTag, { through: 'r_article_tag', throughForeignKey: 'article_id', throughOtherKey: 'tag_id', cascade: [CascadeType.Create, CascadeType.Update, CascadeType.Delete] })
+    tags?: RTag[];
+  }
 
-@Table()
-class RTag {
-  @PrimaryKey()
-  id?: number;
-  @Column()
-  name!: string;
-  @ManyToMany(() => RArticle, { through: 'r_article_tag', throughForeignKey: 'tag_id', throughOtherKey: 'article_id' })
-  articles?: RArticle[];
-}
+  @Table({ name: 'r_tag' })
+  class RTag {
+    @PrimaryKey()
+    id?: number;
+    @Column()
+    name!: string;
+    @ManyToMany(() => RArticle, { through: 'r_article_tag', throughForeignKey: 'tag_id', throughOtherKey: 'article_id' })
+    articles?: RArticle[];
+  }
 
-@Table()
-class TDepartment {
-  @PrimaryKey()
-  id?: number;
-  @Column()
-  name!: string;
-  @HasMany(() => TEmployee, { foreignKey: 'department_id', cascade: [CascadeType.Create, CascadeType.Update, CascadeType.Delete] })
-  employees?: TEmployee[];
-}
+  @Table({ name: 't_department' })
+  class TDepartment {
+    @PrimaryKey()
+    id?: number;
+    @Column()
+    name!: string;
+    @HasMany(() => TEmployee, { foreignKey: 'department_id', cascade: [CascadeType.Create, CascadeType.Update, CascadeType.Delete] })
+    employees?: TEmployee[];
+  }
 
-@Table()
-class TEmployee {
-  @PrimaryKey()
-  id?: number;
-  @Column()
-  name!: string;
-  @Column({ name: 'department_id', type: ColumnType.INTEGER })
-  departmentId?: number;
-  @BelongsTo(() => TDepartment, { foreignKey: 'departmentId' })
-  department?: TDepartment;
+  @Table({ name: 't_employee' })
+  class TEmployee {
+    @PrimaryKey()
+    id?: number;
+    @Column()
+    name!: string;
+    @Column({ name: 'department_id', type: ColumnType.INTEGER })
+    departmentId?: number;
+    @BelongsTo(() => TDepartment, { foreignKey: 'departmentId' })
+    department?: TDepartment;
+  }
+
+  return { RUser, RProfile, ROrder, RArticle, RTag, TDepartment, TEmployee };
 }
 
 // ========== 测试结果类型 ==========
@@ -113,6 +117,7 @@ export class RelationTestStats {
 // ========== 测试运行器 ==========
 
 class RelationTestRunner {
+  private readonly models = createModels();
   private suites: RelationTestSuite[] = [];
   private currentSuite: RelationTestSuite | null = null;
   private orm!: ORM;
@@ -153,6 +158,7 @@ class RelationTestRunner {
   }
 
   run(): RelationTestSuite[] {
+    const { RUser, RProfile, ROrder, RArticle, RTag, TDepartment, TEmployee } = this.models;
     this.suites = [];
     this.orm = initORM({ adapter: this.adapter, logLevel: LogLevel.DEBUG });
 
@@ -169,6 +175,7 @@ class RelationTestRunner {
   }
 
   private runHasOneTests(): void {
+    const { RUser, RProfile } = this.models;
     let testUserId = 0;
 
     this.describe('HasOne 一对一关联测试', () => {
@@ -229,6 +236,7 @@ class RelationTestRunner {
   }
 
   private runHasManyTests(): void {
+    const { RUser, ROrder } = this.models;
     let testUserId = 0;
 
     this.describe('HasMany 一对多关联测试', () => {
@@ -289,6 +297,7 @@ class RelationTestRunner {
   }
 
   private runManyToManyTests(): void {
+    const { RArticle, RTag } = this.models;
     let testArticleId = 0;
 
     this.describe('ManyToMany 多对多关联测试', () => {
@@ -360,6 +369,7 @@ class RelationTestRunner {
   }
 
   private runCascadeTests(): void {
+    const { TDepartment, TEmployee } = this.models;
     let testDeptId = 0;
 
     this.describe('级联操作综合测试', () => {
@@ -414,6 +424,7 @@ class RelationTestRunner {
   }
 
   private runLazyLoadingTests(): void {
+    const { RUser, RProfile, ROrder } = this.models;
     let testUserId = 0;
 
     this.describe('lazy() 延迟加载测试', () => {

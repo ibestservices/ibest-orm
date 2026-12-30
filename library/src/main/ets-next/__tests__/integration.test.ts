@@ -14,80 +14,6 @@ import { setErrorLocale } from '../error';
 
 // ========== 测试实体 ==========
 
-@Table()
-class IntegrationUser {
-  @PrimaryKey()
-  id?: number;
-
-  @Column()
-  @NotNull()
-  @Required()
-  @Length(2, 50)
-  name!: string;
-
-  @Column()
-  @Email()
-  email?: string;
-
-  @Column({ type: ColumnType.INTEGER })
-  @Min(0)
-  @Max(150)
-  age?: number;
-
-  @Column()
-  status?: string;
-
-  @CreatedAt()
-  createdAt?: string;
-
-  @UpdatedAt()
-  updatedAt?: string;
-
-  @SoftDelete()
-  deletedAt?: string;
-
-  orders?: IntegrationOrder[];
-}
-
-@Table()
-class IntegrationOrder {
-  @PrimaryKey()
-  id?: number;
-
-  @Column({ name: 'user_id', type: ColumnType.INTEGER })
-  userId?: number;
-
-  @Column({ type: ColumnType.REAL })
-  amount?: number;
-
-  @Column()
-  status?: string;
-
-  @CreatedAt()
-  createdAt?: string;
-
-  user?: IntegrationUser;
-}
-
-// 注册关联
-const userHasManyOrders: RelationMetadata = {
-  propertyKey: 'orders',
-  type: RelationType.HasMany,
-  target: IntegrationOrder,
-  foreignKey: 'user_id',
-  localKey: 'id'
-};
-metadataStorage.addRelationMetadata(IntegrationUser, userHasManyOrders);
-
-const orderBelongsToUser: RelationMetadata = {
-  propertyKey: 'user',
-  type: RelationType.BelongsTo,
-  target: IntegrationUser,
-  foreignKey: 'userId',
-  localKey: 'id'
-};
-metadataStorage.addRelationMetadata(IntegrationOrder, orderBelongsToUser);
-
 // ========== 测试框架 ==========
 
 interface TestResult {
@@ -171,6 +97,80 @@ function expect<T>(actual: T) {
 let externalAdapter: DatabaseAdapter | null = null;
 
 export function runIntegrationTests(adapter?: DatabaseAdapter): TestSuite[] {
+  @Table({ name: 'integration_user' })
+  class IntegrationUser {
+    @PrimaryKey()
+    id?: number;
+
+    @Column()
+    @NotNull()
+    @Required()
+    @Length(2, 50)
+    name!: string;
+
+    @Column()
+    @Email()
+    email?: string;
+
+    @Column({ type: ColumnType.INTEGER })
+    @Min(0)
+    @Max(150)
+    age?: number;
+
+    @Column()
+    status?: string;
+
+    @CreatedAt()
+    createdAt?: string;
+
+    @UpdatedAt()
+    updatedAt?: string;
+
+    @SoftDelete()
+    deletedAt?: string;
+
+    orders?: IntegrationOrder[];
+  }
+
+  @Table({ name: 'integration_order' })
+  class IntegrationOrder {
+    @PrimaryKey()
+    id?: number;
+
+    @Column({ name: 'user_id', type: ColumnType.INTEGER })
+    userId?: number;
+
+    @Column({ type: ColumnType.REAL })
+    amount?: number;
+
+    @Column()
+    status?: string;
+
+    @CreatedAt()
+    createdAt?: string;
+
+    user?: IntegrationUser;
+  }
+
+  // 注册关联
+  const userHasManyOrders: RelationMetadata = {
+    propertyKey: 'orders',
+    type: RelationType.HasMany,
+    target: IntegrationOrder,
+    foreignKey: 'user_id',
+    localKey: 'id'
+  };
+  metadataStorage.addRelationMetadata(IntegrationUser, userHasManyOrders);
+
+  const orderBelongsToUser: RelationMetadata = {
+    propertyKey: 'user',
+    type: RelationType.BelongsTo,
+    target: IntegrationUser,
+    foreignKey: 'userId',
+    localKey: 'id'
+  };
+  metadataStorage.addRelationMetadata(IntegrationOrder, orderBelongsToUser);
+
   suites.length = 0;
   externalAdapter = adapter || null;
   let orm: ORM;
@@ -395,7 +395,7 @@ export function runPerformanceTests(adapter?: DatabaseAdapter): PerformanceResul
     orm = getORM();
   }
 
-  @Table()
+  @Table({ name: 'perf_user' })
   class PerfUser {
     @PrimaryKey()
     id?: number;

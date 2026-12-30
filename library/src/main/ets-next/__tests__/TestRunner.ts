@@ -3,7 +3,8 @@
  * 在模拟器/真机上运行单元测试
  */
 
-import { ORM, initORM, getORM, DatabaseAdapter } from '../index';
+import { ORM, initORM, getORM } from '../core';
+import { DatabaseAdapter } from '../adapter';
 import { Table, Column, PrimaryKey, CreatedAt, SoftDelete, HasMany, BelongsTo } from '../decorator';
 import { ColumnType, LogLevel } from '../types';
 import { metadataStorage } from '../types/metadata';
@@ -14,87 +15,91 @@ import { formatDate, setTimeFormat, getTimeFormat } from '../utils';
 import { setErrorLocale, getErrorLocale, ErrorCode, ORMError } from '../error';
 
 // ========== 测试实体 ==========
-@Table()
-class TUser {
-  @PrimaryKey()
-  id?: number;
-  @Column()
-  name!: string;
-  @Column({ type: ColumnType.INTEGER })
-  age?: number;
-  @CreatedAt()
-  createdAt?: string;
-}
+function createModels() {
+  @Table({ name: 't_user' })
+  class TUser {
+    @PrimaryKey()
+    id?: number;
+    @Column()
+    name!: string;
+    @Column({ type: ColumnType.INTEGER })
+    age?: number;
+    @CreatedAt()
+    createdAt?: string;
+  }
 
-@Table({ name: 'custom_posts' })
-class TPost {
-  @PrimaryKey()
-  id?: number;
-  @Column()
-  title!: string;
-}
+  @Table({ name: 'custom_posts' })
+  class TPost {
+    @PrimaryKey()
+    id?: number;
+    @Column()
+    title!: string;
+  }
 
-@Table()
-class TComment {
-  @PrimaryKey()
-  id?: number;
-  @Column()
-  content!: string;
-  @SoftDelete()
-  deletedAt?: string;
-}
+  @Table({ name: 't_comment' })
+  class TComment {
+    @PrimaryKey()
+    id?: number;
+    @Column()
+    content!: string;
+    @SoftDelete()
+    deletedAt?: string;
+  }
 
-@Table()
-class TAuthor {
-  @PrimaryKey()
-  id?: number;
-  @Column()
-  name!: string;
+  @Table({ name: 't_author' })
+  class TAuthor {
+    @PrimaryKey()
+    id?: number;
+    @Column()
+    name!: string;
 
-  // 使用装饰器定义一对多关联
-  @HasMany(() => TBook, { foreignKey: 'author_id' })
-  books?: TBook[];
-}
+    // 使用装饰器定义一对多关联
+    @HasMany(() => TBook, { foreignKey: 'author_id' })
+    books?: TBook[];
+  }
 
-@Table()
-class TBook {
-  @PrimaryKey()
-  id?: number;
-  @Column()
-  title!: string;
-  @Column({ name: 'author_id', type: ColumnType.INTEGER })
-  authorId?: number;
+  @Table({ name: 't_book' })
+  class TBook {
+    @PrimaryKey()
+    id?: number;
+    @Column()
+    title!: string;
+    @Column({ name: 'author_id', type: ColumnType.INTEGER })
+    authorId?: number;
 
-  // 使用装饰器定义多对一关联
-  @BelongsTo(() => TAuthor, { foreignKey: 'authorId' })
-  author?: TAuthor;
-}
+    // 使用装饰器定义多对一关联
+    @BelongsTo(() => TAuthor, { foreignKey: 'authorId' })
+    author?: TAuthor;
+  }
 
-@Table()
-class TValidatedUser {
-  @PrimaryKey()
-  id?: number;
-  @Required('用户名不能为空')
-  @Column()
-  username!: string;
-}
+  @Table({ name: 't_validated_user' })
+  class TValidatedUser {
+    @PrimaryKey()
+    id?: number;
+    @Required('用户名不能为空')
+    @Column()
+    username!: string;
+  }
 
-@Table()
-class TLengthUser {
-  @PrimaryKey()
-  id?: number;
-  @Length(3, 10)
-  @Column()
-  name!: string;
-}
+  @Table({ name: 't_length_user' })
+  class TLengthUser {
+    @PrimaryKey()
+    id?: number;
+    @Length(3, 10)
+    @Column()
+    name!: string;
+  }
 
-@Table()
-class TRangeUser {
-  @PrimaryKey()
-  id?: number;
-  @Range(0, 150)
-  @Column({ type: ColumnType.INTEGER })
-  age!: number;
+  @Table({ name: 't_range_user' })
+  class TRangeUser {
+    @PrimaryKey()
+    id?: number;
+    @Range(0, 150)
+    @Column({ type: ColumnType.INTEGER })
+    age!: number;
+  }
+
+  return { TUser, TPost, TComment, TAuthor, TBook, TValidatedUser, TLengthUser, TRangeUser };
 }
 
 // ========== 测试结果类型 ==========
@@ -119,6 +124,7 @@ export class TestStats {
 // ========== 测试运行器 ==========
 
 class TestRunner {
+  private readonly models = createModels();
   private suites: TestSuite[] = [];
   private currentSuite: TestSuite | null = null;
   private externalAdapter: DatabaseAdapter | null = null;
@@ -207,6 +213,7 @@ class TestRunner {
   }
 
   private runORMTests(): void {
+    const { TUser, TPost, TComment, TAuthor, TBook, TValidatedUser, TLengthUser, TRangeUser } = this.models;
     let orm: ORM;
 
     this.describe('ORM 初始化测试', () => {
@@ -319,7 +326,7 @@ class TestRunner {
 
     this.describe('批量操作测试', () => {
       this.it('批量插入', () => {
-        const users: TUser[] = [];
+        const users: InstanceType<typeof TUser>[] = [];
         for (let i = 0; i < 5; i++) {
           const u = new TUser();
           u.name = `批量用户${i}`;
@@ -509,6 +516,7 @@ class TestRunner {
   }
 
   private runAdvancedTests(): void {
+    const { TUser } = this.models;
     const orm = getORM();
 
     this.describe('嵌套事务测试', () => {
@@ -735,7 +743,7 @@ class TestRunner {
 
 // ========== 导出 ==========
 
-let testRunner = new TestRunner();
+let testRunner: TestRunner | null = null;
 
 export function runAllTests(adapter?: DatabaseAdapter): TestSuite[] {
   testRunner = new TestRunner(adapter);
@@ -743,5 +751,5 @@ export function runAllTests(adapter?: DatabaseAdapter): TestSuite[] {
 }
 
 export function getTestStats(): TestStats {
-  return testRunner.getStats();
+  return testRunner?.getStats() ?? new TestStats();
 }

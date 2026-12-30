@@ -4,6 +4,7 @@
 
 import { Class, CascadeType, ValueType, RelationType } from '../types';
 import { metadataStorage, RelationMetadata, EntityMetadata } from '../types/metadata';
+import { ORMError, ErrorCode } from '../error';
 import { DatabaseAdapter } from '../adapter/BaseAdapter';
 import { classToTable, snakeToCamel, getLocalTimeString } from '../utils';
 
@@ -15,6 +16,18 @@ export class CascadeHandler {
 
   constructor(adapter: DatabaseAdapter) {
     this.adapter = adapter;
+  }
+
+  /** 级联关系目前只有一个 localKey，拒绝以部分键执行写入。 */
+  checkKeys(metadata: EntityMetadata, action: CascadeType): void {
+    if (metadata.primaryKeys.length > 1 || metadata.relations.some(relation => {
+      if (!this.shouldCascade(relation, action)) return false;
+      const target = metadataStorage.getEntityMetadata(this.getTargetClass(relation));
+      return target !== undefined && target.primaryKeys.length > 1;
+    })) {
+      throw new ORMError({ code: ErrorCode.CASCADE_FAILED, table: metadata.table.name,
+        suggestion: '级联操作不支持复合主键' });
+    }
   }
 
   /**
@@ -34,7 +47,7 @@ export class CascadeHandler {
       if (!targetMeta) continue;
 
       const pkValue = this.getPrimaryKeyValue(entity, metadata);
-      if (!pkValue) continue;
+      if (pkValue === undefined || pkValue === null) continue;
 
       // ManyToMany 特殊处理
       if (relation.type === RelationType.ManyToMany) {
@@ -69,7 +82,7 @@ export class CascadeHandler {
       if (!targetMeta) continue;
 
       // ManyToMany 特殊处理：同步关联关系
-      if (relation.type === RelationType.ManyToMany && pkValue) {
+      if (relation.type === RelationType.ManyToMany && pkValue !== undefined && pkValue !== null) {
         this.updateManyToMany(relatedData as object[], relation, targetMeta, pkValue);
         continue;
       }
@@ -89,7 +102,7 @@ export class CascadeHandler {
    */
   cascadeDelete<T extends object>(entity: T, metadata: EntityMetadata): void {
     const pkValue = this.getPrimaryKeyValue(entity, metadata);
-    if (!pkValue) return;
+    if (pkValue === undefined || pkValue === null) return;
 
     for (const relation of metadata.relations) {
       if (!this.shouldCascade(relation, CascadeType.Delete)) continue;
@@ -122,7 +135,7 @@ export class CascadeHandler {
    */
   cascadeSoftDelete<T extends object>(entity: T, metadata: EntityMetadata): void {
     const pkValue = this.getPrimaryKeyValue(entity, metadata);
-    if (!pkValue) return;
+    if (pkValue === undefined || pkValue === null) return;
 
     for (const relation of metadata.relations) {
       if (!this.shouldCascade(relation, CascadeType.Delete)) continue;
@@ -201,7 +214,7 @@ export class CascadeHandler {
     const rowId = this.adapter.insert(targetMeta.table.name, values);
 
     // 回写主键到关联对象
-    if (targetMeta.primaryKey && rowId > 0) {
+    if (targetMeta.primaryKey?.isAutoIncrement && rowId > 0) {
       (item as Record<string, unknown>)[targetMeta.primaryKey.propertyKey] = rowId;
     }
   }
@@ -210,7 +223,7 @@ export class CascadeHandler {
     if (!targetMeta.primaryKey) return;
 
     const pkValue = (item as Record<string, unknown>)[targetMeta.primaryKey.propertyKey] as ValueType;
-    if (!pkValue) return;
+    if (pkValue === undefined || pkValue === null) return;
 
     const values: Record<string, ValueType> = {};
     for (const col of targetMeta.columns) {
@@ -258,7 +271,7 @@ export class CascadeHandler {
       let targetPkValue = (item as Record<string, unknown>)[targetMeta.primaryKey.propertyKey] as ValueType;
 
       // 如果关联实体没有主键，先插入它
-      if (!targetPkValue) {
+      if (targetPkValue === undefined || targetPkValue === null) {
         const values: Record<string, ValueType> = {};
         for (const col of targetMeta.columns) {
           if (col.isPrimaryKey && col.isAutoIncrement) continue;
@@ -274,7 +287,7 @@ export class CascadeHandler {
         }
       }
 
-      if (!targetPkValue) continue;
+      if (targetPkValue === undefined || targetPkValue === null) continue;
 
       // 插入中间表记录
       const sql = `INSERT OR IGNORE INTO ${throughTable} (${fk1}, ${fk2}) VALUES (?, ?)`;

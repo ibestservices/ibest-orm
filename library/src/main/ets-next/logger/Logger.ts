@@ -23,6 +23,13 @@ export class Logger {
   private static instance: Logger;
   private level: LogLevel = LogLevel.WARN;
   private sqlLogs: SQLLogEntry[] = [];
+  private logParameters: boolean = false;
+
+  /** 仅在开发调试时主动开启参数记录。 */
+  setLogParameters(enabled: boolean): void {
+    this.logParameters = enabled;
+    if (!enabled) this.sqlLogs.forEach(entry => { delete entry.params; });
+  }
   private maxLogs: number = 100;
 
   private constructor() {}
@@ -88,6 +95,7 @@ export class Logger {
    * 记录 SQL 执行
    */
   logSQL(sql: string, params?: unknown[], duration?: number): void {
+    if (!this.logParameters || this.level !== LogLevel.DEBUG) params = undefined;
     const entry: SQLLogEntry = {
       sql,
       params,

@@ -4,7 +4,8 @@
  */
 
 import { relationalStore } from '@kit.ArkData';
-import { Context } from '@kit.AbilityKit';
+import { quoteIdentifier } from '../utils';
+import { common } from '@kit.AbilityKit';
 import { BaseAdapter, ResultSet } from './BaseAdapter';
 import { ValueType, ValuesBucket } from '../types';
 
@@ -69,9 +70,9 @@ class RdbResultSet implements ResultSet {
 export class RelationalStoreAdapter extends BaseAdapter {
   private store: relationalStore.RdbStore | null = null;
   private config: StoreConfig;
-  private context: Context;
+  private context: common.Context;
 
-  constructor(context: Context, config: StoreConfig) {
+  constructor(context: common.Context, config: StoreConfig) {
     super();
     this.context = context;
     this.config = config;
@@ -132,23 +133,24 @@ export class RelationalStoreAdapter extends BaseAdapter {
   update(table: string, values: ValuesBucket, whereClause: string, whereArgs: ValueType[]): number {
     if (!this.store) throw new Error('Database not initialized');
 
-    // 构建 UPDATE SQL
-    const setClauses = Object.keys(values).map(k => `${k} = ?`).join(', ');
-    const setValues = Object.values(values) as ValueType[];
-    const sql = `UPDATE ${table} SET ${setClauses} WHERE ${whereClause}`;
-    const params = [...setValues, ...whereArgs];
-
-    this.store.executeSync(sql, params as relationalStore.ValueType[]);
-    return 1;
+    const fields = Object.keys(values);
+    if (!fields.length || !whereClause.trim()) throw new Error('UPDATE requires values and a condition');
+    const assignments = fields.map(field => quoteIdentifier(field) + ' = ?').join(', ');
+    const sql = `UPDATE ${quoteIdentifier(table)} SET ${assignments} WHERE ${whereClause}`;
+    return this.executeChange(sql, [...fields.map(field => values[field]), ...whereArgs]);
   }
 
   delete(table: string, whereClause: string, whereArgs: ValueType[]): number {
+    // 不反向解析 WHERE，保留括号、BETWEEN、OR 和绑定参数的原始顺序。
+    const suffix = whereClause ? ' WHERE ' + whereClause : '';
+    return this.executeChange('DELETE FROM ' + quoteIdentifier(table) + suffix, whereArgs);
+  }
+
+  private executeChange(sql: string, params: ValueType[]): number {
     if (!this.store) throw new Error('Database not initialized');
-
-    const predicates = new relationalStore.RdbPredicates(table);
-    this.applyWhereClause(predicates, whereClause, whereArgs);
-
-    return this.store.deleteSync(predicates);
+    const affected = this.store.executeSync(sql, params as relationalStore.ValueType[]);
+    if (typeof affected !== 'number') throw new Error('Invalid affected row count');
+    return affected;
   }
 
   beginTransaction(): void {
@@ -168,105 +170,9 @@ export class RelationalStoreAdapter extends BaseAdapter {
 
   async close(): Promise<void> {
     if (this.store) {
+      await this.store.close();
       this.store = null;
       this.connected = false;
-    }
-  }
-
-  /**
-   * 解析 WHERE 子句并应用到 RdbPredicates
-   * 支持多条件 AND 连接
-   */
-  private applyWhereClause(predicates: relationalStore.RdbPredicates, whereClause: string, whereArgs: ValueType[]): void {
-    if (!whereClause) return;
-
-    let paramIndex = 0;
-    // 按 AND 分割条件
-    const conditions = whereClause.split(/\s+AND\s+/i);
-
-    for (const cond of conditions) {
-      const trimmed = cond.trim();
-
-      // IS NULL
-      const isNullMatch = trimmed.match(/(\w+)\s+IS\s+NULL/i);
-      if (isNullMatch) {
-        predicates.isNull(isNullMatch[1]);
-        continue;
-      }
-
-      // IS NOT NULL
-      const isNotNullMatch = trimmed.match(/(\w+)\s+IS\s+NOT\s+NULL/i);
-      if (isNotNullMatch) {
-        predicates.isNotNull(isNotNullMatch[1]);
-        continue;
-      }
-
-      // field IN (?, ?, ...)
-      const inMatch = trimmed.match(/(\w+)\s+IN\s*\(([^)]+)\)/i);
-      if (inMatch) {
-        const field = inMatch[1];
-        const placeholderCount = inMatch[2].split(',').length;
-        const values = whereArgs.slice(paramIndex, paramIndex + placeholderCount);
-        predicates.in(field, values as relationalStore.ValueType[]);
-        paramIndex += placeholderCount;
-        continue;
-      }
-
-      // field >= ?
-      const gteMatch = trimmed.match(/(\w+)\s*>=\s*\?/);
-      if (gteMatch) {
-        predicates.greaterThanOrEqualTo(gteMatch[1], whereArgs[paramIndex] as relationalStore.ValueType);
-        paramIndex++;
-        continue;
-      }
-
-      // field > ?
-      const gtMatch = trimmed.match(/(\w+)\s*>\s*\?/);
-      if (gtMatch) {
-        predicates.greaterThan(gtMatch[1], whereArgs[paramIndex] as relationalStore.ValueType);
-        paramIndex++;
-        continue;
-      }
-
-      // field <= ?
-      const lteMatch = trimmed.match(/(\w+)\s*<=\s*\?/);
-      if (lteMatch) {
-        predicates.lessThanOrEqualTo(lteMatch[1], whereArgs[paramIndex] as relationalStore.ValueType);
-        paramIndex++;
-        continue;
-      }
-
-      // field < ?
-      const ltMatch = trimmed.match(/(\w+)\s*<\s*\?/);
-      if (ltMatch) {
-        predicates.lessThan(ltMatch[1], whereArgs[paramIndex] as relationalStore.ValueType);
-        paramIndex++;
-        continue;
-      }
-
-      // field != ?
-      const neMatch = trimmed.match(/(\w+)\s*!=\s*\?/);
-      if (neMatch) {
-        predicates.notEqualTo(neMatch[1], whereArgs[paramIndex] as relationalStore.ValueType);
-        paramIndex++;
-        continue;
-      }
-
-      // field LIKE ?
-      const likeMatch = trimmed.match(/(\w+)\s+LIKE\s+\?/i);
-      if (likeMatch) {
-        predicates.like(likeMatch[1], whereArgs[paramIndex] as string);
-        paramIndex++;
-        continue;
-      }
-
-      // field = ?
-      const eqMatch = trimmed.match(/(\w+)\s*=\s*\?/);
-      if (eqMatch) {
-        predicates.equalTo(eqMatch[1], whereArgs[paramIndex] as relationalStore.ValueType);
-        paramIndex++;
-        continue;
-      }
     }
   }
 }
@@ -274,7 +180,7 @@ export class RelationalStoreAdapter extends BaseAdapter {
 /**
  * 创建并初始化适配器
  */
-export async function createRelationalStoreAdapter(context: Context, config: StoreConfig): Promise<RelationalStoreAdapter> {
+export async function createRelationalStoreAdapter(context: common.Context, config: StoreConfig): Promise<RelationalStoreAdapter> {
   const adapter = new RelationalStoreAdapter(context, config);
   await adapter.init();
   return adapter;

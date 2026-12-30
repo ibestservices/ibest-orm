@@ -2,15 +2,15 @@
  * 核心 ORM 类
  */
 
-import { Class, ORMConfig, LogLevel, ColumnType, ValueType, ValuesBucket, RelationType } from '../types';
+import { Class, ORMConfig, LogLevel, ColumnType, ValueType, ValuesBucket, RelationType, CascadeType } from '../types';
 import { metadataStorage, EntityMetadata, ColumnMetadata } from '../types/metadata';
 import { DatabaseAdapter } from '../adapter/BaseAdapter';
 import { createRelationalStoreAdapter } from '../adapter/RelationalStoreAdapter';
 import { QueryBuilder } from '../query/QueryBuilder';
 import { CascadeHandler } from '../relation/CascadeHandler';
-import { ORMError, ErrorCode } from '../error';
+import { ORMError, ErrorCode, MigrationError } from '../error';
 import { Logger, getLogger } from '../logger';
-import { classToTable, getLocalTimeString } from '../utils';
+import { classToTable, getLocalTimeString, quoteIdentifier } from '../utils';
 
 /**
  * 迁移日志记录
@@ -33,6 +33,8 @@ export class ORM {
   private logger: Logger;
   private migrationLogs: MigrationLog[] = [];
   private transactionDepth: number = 0;
+  private rollbackOnly = false;
+  private callbackActive = false;
   private cascadeHandler: CascadeHandler;
 
   constructor(adapter: DatabaseAdapter, config: ORMConfig = {}) {
@@ -134,8 +136,7 @@ export class ORM {
       return this.insertSingle(entity);
     }
 
-    const pkValue = (entity as Record<string, unknown>)[metadata.primaryKey.propertyKey];
-    if (pkValue) {
+    if (this.hasKey(entity, metadata)) {
       return this.updateSingle(entity);
     }
 
@@ -150,8 +151,9 @@ export class ORM {
     const entityClass = entity.constructor as Class<T>;
     const metadata = metadataStorage.getEntityMetadata(entityClass);
 
+    if (metadata) this.cascadeHandler.checkKeys(metadata, CascadeType.Create);
     const id = this.insertSingle(entity);
-    if (id > 0 && metadata) {
+    if (metadata) {
       this.cascadeHandler.cascadeCreate(entity, metadata);
     }
     return id;
@@ -165,26 +167,14 @@ export class ORM {
     const entityClass = entity.constructor as Class<T>;
     const metadata = metadataStorage.getEntityMetadata(entityClass);
 
-    if (!metadata?.primaryKey) {
-      const id = this.insertSingle(entity);
-      if (id > 0 && metadata) {
-        this.cascadeHandler.cascadeCreate(entity, metadata);
-      }
-      return id;
-    }
+    if (!metadata) return this.insertSingle(entity);
+    const update = this.hasKey(entity, metadata);
+    if (!update) return this.insertWithRelations(entity);
+    this.cascadeHandler.checkKeys(metadata, CascadeType.Update);
 
-    const pkValue = (entity as Record<string, unknown>)[metadata.primaryKey.propertyKey];
-    if (pkValue) {
-      const count = this.updateSingle(entity);
-      this.cascadeHandler.cascadeUpdate(entity, metadata);
-      return count;
-    }
-
-    const id = this.insertSingle(entity);
-    if (id > 0) {
-      this.cascadeHandler.cascadeCreate(entity, metadata);
-    }
-    return id;
+    const count = this.updateSingle(entity);
+    if (count > 0) this.cascadeHandler.cascadeUpdate(entity, metadata);
+    return count;
   }
 
   /**
@@ -204,12 +194,10 @@ export class ORM {
       });
     }
 
-    // 先级联删除关联数据
+    const key = this.keyFilter(entity, metadata);
+    this.cascadeHandler.checkKeys(metadata, CascadeType.Delete);
     this.cascadeHandler.cascadeDelete(entity, metadata);
-
-    // 再删除主实体
-    const pkValue = (entity as Record<string, unknown>)[metadata.primaryKey.propertyKey];
-    return this.adapter.delete(tableName, `${metadata.primaryKey.name} = ?`, [pkValue as ValueType]);
+    return this.adapter.delete(tableName, key.sql, key.params);
   }
 
   /**
@@ -228,16 +216,34 @@ export class ORM {
       });
     }
 
-    const pkValue = (entity as Record<string, unknown>)[metadata.primaryKey.propertyKey];
-    if (!pkValue) {
-      throw new ORMError({
-        code: ErrorCode.PRIMARY_KEY_MISSING,
-        table: tableName,
-        suggestion: '删除操作需要实体有主键值'
-      });
-    }
+    const key = this.keyFilter(entity, metadata);
+    return this.adapter.delete(tableName, key.sql, key.params);
+  }
 
-    return this.adapter.delete(tableName, `${metadata.primaryKey.name} = ?`, [pkValue as ValueType]);
+  private keys(metadata: EntityMetadata): ColumnMetadata[] {
+    if (metadata.primaryKeys.length) return metadata.primaryKeys;
+    return metadata.primaryKey ? [metadata.primaryKey] : [];
+  }
+
+  private hasKey(entity: object, metadata: EntityMetadata): boolean {
+    const keys = this.keys(metadata);
+    const values = entity as Record<string, unknown>;
+    const supplied = keys.filter(k => values[k.propertyKey] !== null && values[k.propertyKey] !== undefined);
+    if (keys.length > 1 && supplied.length !== keys.length) {
+      throw new ORMError({ code: ErrorCode.PRIMARY_KEY_MISSING, table: metadata.table.name });
+    }
+    return supplied.length > 0;
+  }
+
+  private keyFilter(entity: object, metadata: EntityMetadata): { sql: string; params: ValueType[] } {
+    if (!this.hasKey(entity, metadata)) {
+      throw new ORMError({ code: ErrorCode.PRIMARY_KEY_MISSING, table: metadata.table.name });
+    }
+    const keys = this.keys(metadata);
+    return {
+      sql: keys.map(k => `${k.name} = ?`).join(' AND '),
+      params: keys.map(k => (entity as Record<string, ValueType>)[k.propertyKey])
+    };
   }
 
   /**
@@ -246,6 +252,10 @@ export class ORM {
   deleteById<T>(entityClass: Class<T>, id: number | number[]): number {
     const metadata = metadataStorage.getEntityMetadata(entityClass);
     const tableName = metadata?.table.name || classToTable(entityClass.name);
+    if (metadata && metadata.primaryKeys.length > 1) {
+      throw new ORMError({ code: ErrorCode.INVALID_QUERY, table: tableName,
+        suggestion: '复合主键请使用 delete(entity) 并提供完整主键' });
+    }
     const pkName = metadata?.primaryKey?.name || 'id';
 
     if (Array.isArray(id)) {
@@ -266,6 +276,7 @@ export class ORM {
   beginTransaction(): void {
     if (this.transactionDepth === 0) {
       this.adapter.beginTransaction();
+      this.rollbackOnly = false;
     }
     // 嵌套事务仅增加深度计数，不创建 SAVEPOINT
     this.transactionDepth++;
@@ -276,24 +287,31 @@ export class ORM {
    */
   commit(): void {
     if (this.transactionDepth <= 0) return;
-    this.transactionDepth--;
-    if (this.transactionDepth === 0) {
-      this.adapter.commit();
+    if (this.transactionDepth > 1) {
+      this.transactionDepth--;
+      return;
     }
-    // 嵌套事务仅减少深度计数
+    if (this.callbackActive) {
+      throw new ORMError({ code: ErrorCode.TRANSACTION_FAILED, message: '回调事务由 ORM 自动提交' });
+    }
+    if (this.rollbackOnly) {
+      this.rollback();
+      throw new ORMError({ code: ErrorCode.TRANSACTION_FAILED, message: '内层已回滚，事务无法提交' });
+    }
+    this.adapter.commit();
+    this.transactionDepth = 0;
   }
 
-  /**
-   * 回滚事务（支持嵌套）
-   * 注意：内层回滚会标记整个事务需要回滚
-   */
+  /** 未使用保存点，内层回滚使整笔事务失效。 */
   rollback(): void {
-    if (this.transactionDepth <= 0) return;
-    this.transactionDepth--;
-    if (this.transactionDepth === 0) {
+    if (this.transactionDepth === 0) return;
+    this.rollbackOnly = true;
+    if (this.transactionDepth === 1 && this.callbackActive) return;
+    if (this.transactionDepth === 1) {
       this.adapter.rollback();
+      this.rollbackOnly = false;
     }
-    // 嵌套事务仅减少深度计数，实际回滚在最外层
+    this.transactionDepth--;
   }
 
   /**
@@ -303,17 +321,27 @@ export class ORM {
     return this.transactionDepth;
   }
 
-  /**
-   * 事务执行（自动提交/回滚，支持嵌套）
-   */
+  /** 同一实例仅允许一个回调事务，避免把并发调用当作嵌套。 */
   async transaction<R>(fn: (orm: ORM) => Promise<R>): Promise<R> {
+    if (this.callbackActive || this.transactionDepth > 0) {
+      throw new ORMError({ code: ErrorCode.TRANSACTION_FAILED, message: '当前实例已有未结束的事务' });
+    }
     this.beginTransaction();
+    this.callbackActive = true;
     try {
-      const result = await fn(this);
+      let result: R;
+      try {
+        result = await fn(this);
+      } finally {
+        this.callbackActive = false;
+      }
+      if (this.getTransactionDepth() !== 1) {
+        throw new ORMError({ code: ErrorCode.TRANSACTION_FAILED, message: '事务层级不匹配' });
+      }
       this.commit();
       return result;
     } catch (error) {
-      this.rollback();
+      while (this.getTransactionDepth() > 0) this.rollback();
       throw error;
     }
   }
@@ -368,7 +396,7 @@ export class ORM {
           name: result.getValue(result.getColumnIndex('name')) as string,
           type: result.getValue(result.getColumnIndex('type')) as string,
           notnull: (result.getValue(result.getColumnIndex('notnull')) as number) === 1,
-          pk: (result.getValue(result.getColumnIndex('pk')) as number) === 1
+          pk: (result.getValue(result.getColumnIndex('pk')) as number) > 0
         });
         result.goToNextRow();
       }
@@ -470,11 +498,12 @@ export class ORM {
     const metadata = metadataStorage.getEntityMetadata(entityClass);
     const tableName = metadata?.table.name || classToTable(entityClass.name);
 
+    if (metadata && metadata.primaryKeys.length > 1) this.hasKey(entity, metadata);
     const values = this.entityToValues(entity, metadata, true);
     const rowId = this.adapter.insert(tableName, values);
 
     // 回写主键
-    if (metadata?.primaryKey && rowId > 0) {
+    if (metadata?.primaryKey?.isAutoIncrement && metadata.primaryKeys.length <= 1 && rowId > 0) {
       (entity as Record<string, unknown>)[metadata.primaryKey.propertyKey] = rowId;
     }
 
@@ -493,10 +522,9 @@ export class ORM {
       });
     }
 
-    const pkValue = (entity as Record<string, unknown>)[metadata.primaryKey.propertyKey];
+    const key = this.keyFilter(entity, metadata);
     const values = this.entityToValues(entity, metadata, false);
-
-    return this.adapter.update(tableName, values, `${metadata.primaryKey.name} = ?`, [pkValue as ValueType]);
+    return this.adapter.update(tableName, values, key.sql, key.params);
   }
 
   private entityToValues<T extends object>(entity: T, metadata: EntityMetadata | undefined, isInsert: boolean): ValuesBucket {
@@ -506,7 +534,7 @@ export class ORM {
     if (metadata) {
       for (const col of metadata.columns) {
         // 跳过自增主键
-        if (isInsert && col.isPrimaryKey && col.isAutoIncrement) continue;
+        if (isInsert && col.isPrimaryKey && col.isAutoIncrement && metadata.primaryKeys.length <= 1) continue;
         // 跳过主键更新
         if (!isInsert && col.isPrimaryKey) continue;
 
@@ -518,7 +546,7 @@ export class ORM {
           const value = (entity as Record<string, unknown>)[col.propertyKey];
           if (value !== undefined) {
             values[col.name] = value as ValueType;
-          } else if (isInsert) {
+          } else if (isInsert && col.defaultValue !== undefined) {
             values[col.name] = col.defaultValue as ValueType;
           }
         }
@@ -615,127 +643,70 @@ export class ORM {
     }
   }
 
-  /**
-   * 删除字段（带数据备份）
-   * SQLite 不支持 DROP COLUMN，需要重建表
-   */
+  /** 依赖 SQLite 的原子删列；旧引擎或有依赖时保留原表并报告失败。 */
   dropColumn(tableName: string, columnName: string, backup: boolean = true): void {
-    // 1. 获取现有表结构
-    const infoSql = `PRAGMA table_info('${tableName}')`;
-    const result = this.adapter.query(infoSql);
-
-    const columns: { name: string; type: string; notnull: number; pk: number }[] = [];
-    if (result.goToFirstRow()) {
-      while (!result.isEnded) {
-        const name = result.getValue(result.getColumnIndex('name')) as string;
-        if (name !== columnName) {
-          columns.push({
-            name,
-            type: result.getValue(result.getColumnIndex('type')) as string,
-            notnull: result.getValue(result.getColumnIndex('notnull')) as number,
-            pk: result.getValue(result.getColumnIndex('pk')) as number
-          });
-        }
-        result.goToNextRow();
-      }
+    if (!backup) {
+      throw new MigrationError({ table: tableName, message: '不允许在没有数据保护的情况下重建表' });
     }
-    result.close();
-
-    if (columns.length === 0) {
-      this.logger.warn(`表 ${tableName} 不存在或无法删除所有字段`);
-      return;
+    const sql = `ALTER TABLE ${quoteIdentifier(tableName)} DROP COLUMN ${quoteIdentifier(columnName)}`;
+    try {
+      this.adapter.executeSqlSync(sql);
+    } catch (error) {
+      throw new MigrationError({ table: tableName, message: '无法安全删除字段', cause: error as Error });
     }
-
-    const tempTable = `${tableName}_backup_${Date.now()}`;
-    const columnNames = columns.map(c => c.name).join(', ');
-
-    // 2. 备份数据到临时表
-    if (backup) {
-      const backupSql = `CREATE TABLE ${tempTable} AS SELECT ${columnNames} FROM ${tableName}`;
-      this.adapter.executeSqlSync(backupSql);
-      this.logger.debug(`备份数据: ${backupSql}`);
-    }
-
-    // 3. 删除原表
-    this.adapter.executeSqlSync(`DROP TABLE ${tableName}`);
-
-    // 4. 创建新表（不含被删除的字段）
-    const columnDefs = columns.map(c => {
-      const parts = [c.name, c.type];
-      if (c.notnull) parts.push('NOT NULL');
-      if (c.pk) parts.push('PRIMARY KEY');
-      return parts.join(' ');
-    });
-    const createSql = `CREATE TABLE ${tableName} (${columnDefs.join(', ')})`;
-    this.adapter.executeSqlSync(createSql);
-
-    // 5. 恢复数据
-    if (backup) {
-      const restoreSql = `INSERT INTO ${tableName} SELECT * FROM ${tempTable}`;
-      this.adapter.executeSqlSync(restoreSql);
-      this.adapter.executeSqlSync(`DROP TABLE ${tempTable}`);
-    }
-
-    this.logMigration({ tableName, action: 'drop_column', columnName, sql: `DROP COLUMN ${columnName}` });
-    this.logger.debug(`删除字段: ${tableName}.${columnName}`);
+    this.logMigration({ tableName, action: 'drop_column', columnName, sql });
   }
 
-  /**
-   * 修改字段类型
-   * SQLite 不支持 ALTER COLUMN，需要重建表
-   */
+  /** 仅重建能够完整还原的简单表。复杂约束、外部依赖和索引须显式迁移。 */
   modifyColumn(tableName: string, columnName: string, newType: ColumnType): void {
-    // 1. 获取现有表结构
-    const infoSql = `PRAGMA table_info('${tableName}')`;
-    const result = this.adapter.query(infoSql);
-
-    const columns: { name: string; type: string; notnull: number; pk: number }[] = [];
-    if (result.goToFirstRow()) {
-      while (!result.isEnded) {
-        const name = result.getValue(result.getColumnIndex('name')) as string;
-        columns.push({
-          name,
-          type: name === columnName ? newType : result.getValue(result.getColumnIndex('type')) as string,
-          notnull: result.getValue(result.getColumnIndex('notnull')) as number,
-          pk: result.getValue(result.getColumnIndex('pk')) as number
-        });
-        result.goToNextRow();
-      }
+    if (!Object.values(ColumnType).includes(newType)) {
+      throw new MigrationError({ table: tableName, message: '无效的字段类型' });
     }
-    result.close();
-
-    if (columns.length === 0) {
-      this.logger.warn(`表 ${tableName} 不存在`);
-      return;
+    this.beginTransaction();
+    try {
+      const sql = this.buildModifiedTable(tableName, columnName, newType);
+      const table = quoteIdentifier(tableName);
+      const temp = quoteIdentifier(tableName + '_modify_' + Date.now());
+      this.adapter.executeSqlSync(`CREATE TABLE ${temp} (${sql})`);
+      this.adapter.executeSqlSync(`INSERT INTO ${temp} SELECT * FROM ${table}`);
+      this.adapter.executeSqlSync(`DROP TABLE ${table}`);
+      this.adapter.executeSqlSync(`ALTER TABLE ${temp} RENAME TO ${table}`);
+      this.commit();
+    } catch (error) {
+      this.rollback();
+      if (error instanceof MigrationError) throw error;
+      throw new MigrationError({ table: tableName, message: '修改字段失败', cause: error as Error });
     }
-
-    const tempTable = `${tableName}_modify_${Date.now()}`;
-    const columnNames = columns.map(c => c.name).join(', ');
-
-    // 2. 备份数据
-    const backupSql = `CREATE TABLE ${tempTable} AS SELECT ${columnNames} FROM ${tableName}`;
-    this.adapter.executeSqlSync(backupSql);
-
-    // 3. 删除原表
-    this.adapter.executeSqlSync(`DROP TABLE ${tableName}`);
-
-    // 4. 创建新表（使用新类型）
-    const columnDefs = columns.map(c => {
-      const parts = [c.name, c.type];
-      if (c.notnull) parts.push('NOT NULL');
-      if (c.pk) parts.push('PRIMARY KEY');
-      return parts.join(' ');
-    });
-    const createSql = `CREATE TABLE ${tableName} (${columnDefs.join(', ')})`;
-    this.adapter.executeSqlSync(createSql);
-
-    // 5. 恢复数据
-    const restoreSql = `INSERT INTO ${tableName} SELECT ${columnNames} FROM ${tempTable}`;
-    this.adapter.executeSqlSync(restoreSql);
-    this.adapter.executeSqlSync(`DROP TABLE ${tempTable}`);
-
     this.logMigration({ tableName, action: 'modify_column', columnName, sql: `MODIFY ${columnName} ${newType}` });
-    this.logger.debug(`修改字段类型: ${tableName}.${columnName} -> ${newType}`);
+  }
+
+  private buildModifiedTable(table: string, column: string, type: ColumnType): string {
+    const result = this.adapter.query(
+      "SELECT type, sql FROM sqlite_master WHERE tbl_name = ? COLLATE NOCASE " +
+      "OR (type IN ('view','trigger') AND instr(lower(sql), lower(?)) > 0) " +
+      "OR (type = 'table' AND sql LIKE '%REFERENCES%' AND instr(lower(sql), lower(?)) > 0)",
+      [table, table, table]);
+    const unsupported = new MigrationError({ table, message: '无法安全重建表，请显式迁移并保留约束和索引' });
+    let ddl: string;
+    try {
+      if (result.rowCount !== 1 || !result.goToFirstRow() || result.getValue(0) !== 'table') throw unsupported;
+      ddl = String(result.getValue(1));
+    } finally {
+      result.close();
+    }
+    const schema = /^CREATE TABLE\s+(?:\w+|"\w+")\s*\(([^()]+)\)\s*$/i.exec(ddl);
+    if (!schema) throw unsupported;
+    let found = false;
+    const definitions = schema[1].split(',').map(def => {
+      const parts = /^\s*(\w+)\s+(INTEGER|REAL|TEXT|BLOB)((?:\s+NOT NULL)?(?:\s+PRIMARY KEY)?)\s*$/i.exec(def);
+      if (!parts) throw unsupported;
+      if (parts[1] !== column) return def;
+      if (/PRIMARY KEY/i.test(parts[3])) throw unsupported;
+      found = true;
+      return parts[1] + ' ' + type + parts[3];
+    });
+    if (!found) throw new MigrationError({ table, message: '字段不存在' });
+    return definitions.join(', ');
   }
 
   /**
@@ -747,8 +718,8 @@ export class ORM {
       case 'create_table':
         return `DROP TABLE IF EXISTS ${log.tableName};`;
       case 'add_column':
-        // SQLite 不支持 DROP COLUMN，返回注释说明
-        return `-- DROP COLUMN ${log.columnName} FROM ${log.tableName} (需要重建表)`;
+        // 回滚可能造成数据丢失，仅提供提示
+        return `-- DROP COLUMN ${log.columnName} FROM ${log.tableName} (请先确认数据备份及引擎支持)`;
       case 'drop_column':
         // 无法恢复已删除的字段，返回注释
         return `-- 无法自动恢复已删除的字段 ${log.columnName}`;
@@ -849,6 +820,6 @@ export async function IBestORMInit(context: object, options?: IBestORMInitOption
   return initORM({
     adapter,
     debug: options?.debug ?? true,
-    logLevel: options?.logLevel ?? LogLevel.DEBUG
+    logLevel: options?.logLevel
   });
 }

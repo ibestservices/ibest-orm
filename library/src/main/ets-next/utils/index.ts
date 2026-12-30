@@ -1,5 +1,9 @@
 export { camelToSnake, snakeToCamel, lowerFirst, upperFirst, classToTable, propertyToColumn } from './naming';
 
+export function quoteIdentifier(name: string): string {
+  return '"' + name.replace(/"/g, '""') + '"';
+}
+
 /**
  * 时间格式配置
  */
